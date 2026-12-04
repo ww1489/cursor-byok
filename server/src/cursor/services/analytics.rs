@@ -174,3 +174,209 @@ fn encode_unary(message: &impl Message, framed: bool) -> Bytes {
     output.extend_from_slice(&payload);
     output.freeze()
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::to_bytes, http::HeaderMap};
+
+    use super::*;
+
+    fn upstream(config: Value, framed: bool) -> proxy::BufferedResponse {
+        let message = BootstrapStatsigResponse {
+            config: config.to_string(),
+            generated_at_ms: 123456789,
+        };
+        let payload = message.encode_to_vec();
+        let body = if framed {
+            let mut body = vec![0];
+            body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            body.extend_from_slice(&payload);
+            body
+        } else {
+            payload
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-upstream", HeaderValue::from_static("preserved"));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/proto"),
+        );
+        headers.insert(header::CONTENT_LENGTH, body.len().into());
+        proxy::BufferedResponse {
+            status: StatusCode::CREATED,
+            headers,
+            body: body.into(),
+        }
+    }
+
+    async fn decode_response(response: Response<Body>, framed: bool) -> (Value, u64) {
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(
+            parts.headers[header::CONTENT_LENGTH],
+            body.len().to_string()
+        );
+        let payload = if framed {
+            assert_eq!(body[0], 0);
+            assert_eq!(
+                u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize,
+                body.len() - 5
+            );
+            &body[5..]
+        } else {
+            &body[..]
+        };
+        let message = BootstrapStatsigResponse::decode(payload).unwrap();
+        (
+            serde_json::from_str(&message.config).unwrap(),
+            message.generated_at_ms,
+        )
+    }
+
+    #[tokio::test]
+    async fn upstream_response_selects_backend_loop_and_preserves_config() {
+        for (hash, retries, local_loop) in [
+            ("none", "nal_agent_retries", "agent_host_local_loop"),
+            ("djb2", "101914982", "1967931573"),
+            (
+                "sha256",
+                "ifvjhhnfrCEApPQP1Pgv02EJdaWKslFkfOhSOAezhxk=",
+                "pL49GCl+NNaNm8gwzyKmb8/Gz7VEiiUMVG56Nk3v+d0=",
+            ),
+        ] {
+            for framed in [false, true] {
+                let config = json!({
+                    "hash_used": hash,
+                    "feature_gates": {
+                        (retries): {"name": "upstream-retries", "value": false, "ruleID": "r1", "unknown": [1, 2]},
+                        (local_loop): {"name": "upstream-loop", "value": true, "rule_id": "r2", "secondary_exposures": [{"gate": "other"}]},
+                        "unrelated": {"value": true}
+                    },
+                    "dynamic_configs": {"config": {"value": 42}},
+                    "layer_configs": {"layer": {"value": {"limit": 7}}},
+                    "user": {"userID": "upstream-user"},
+                    "sdkParams": {"stableID": "upstream-id"},
+                    "time": 123,
+                    "unknown": ["keep"]
+                });
+                let mut expected = config.clone();
+                expected["feature_gates"][retries]["value"] = json!(true);
+                expected["feature_gates"][local_loop]["value"] = json!(false);
+                let response = patch_upstream(upstream(config, framed)).unwrap();
+                assert_eq!(response.status(), StatusCode::CREATED);
+                assert_eq!(response.headers()["x-upstream"], "preserved");
+                assert_eq!(
+                    response.headers()[header::CONTENT_TYPE],
+                    "application/proto"
+                );
+                let (actual, timestamp) = decode_response(response, framed).await;
+                assert_eq!(actual["feature_gates"][local_loop]["value"], json!(false));
+                assert_eq!(actual, expected, "hash={hash}, framed={framed}");
+                assert_eq!(timestamp, 123456789);
+                let response = patch_upstream(upstream(actual, framed)).unwrap();
+                assert_eq!(decode_response(response, framed).await.0, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_response_synthesizes_missing_or_malformed_gates() {
+        for gates in [
+            None,
+            Some(json!({})),
+            Some(json!({
+                "nal_agent_retries": null,
+                "agent_host_local_loop": "invalid"
+            })),
+        ] {
+            let mut config = json!({"hash_used": "none"});
+            if let Some(gates) = gates {
+                config["feature_gates"] = gates;
+            }
+            let response = patch_upstream(upstream(config, false)).unwrap();
+            let (actual, _) = decode_response(response, false).await;
+            assert_eq!(
+                actual["feature_gates"]["agent_host_local_loop"]["value"],
+                json!(false)
+            );
+            for (name, value, rule) in [
+                ("nal_agent_retries", true, "local_enabled"),
+                ("agent_host_local_loop", false, "local_disabled"),
+            ] {
+                assert_eq!(
+                    actual["feature_gates"][name],
+                    json!({
+                        "name": name,
+                        "value": value,
+                        "rule_id": rule,
+                        "ruleID": rule,
+                        "group_name": rule,
+                        "groupName": rule,
+                        "secondary_exposures": [],
+                        "secondaryExposures": [],
+                        "undelegated_secondary_exposures": [],
+                        "undelegatedSecondaryExposures": [],
+                        "is_device_based": false,
+                        "isDeviceBased": false,
+                        "id_type": "userID",
+                        "idType": "userID"
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_response_selects_backend_loop() {
+        let response = local_response().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/proto"
+        );
+        let (config, timestamp) = decode_response(response, false).await;
+        assert_eq!(
+            config["feature_gates"]["agent_host_local_loop"]["value"],
+            json!(false)
+        );
+        assert_eq!(
+            config["feature_gates"]["nal_agent_retries"]["value"],
+            json!(true)
+        );
+        assert_eq!(config["hash_used"], "none");
+        assert_eq!(config["time"], timestamp);
+        assert!(timestamp > 0);
+        let (expected, _) = decode_response(
+            patch_upstream(upstream(json!({"hash_used": "none"}), false)).unwrap(),
+            false,
+        )
+        .await;
+        assert_eq!(config["feature_gates"], expected["feature_gates"]);
+    }
+
+    #[test]
+    fn invalid_upstream_bootstraps_remain_errors() {
+        for config in [json!(null), json!([]), json!({"feature_gates": []})] {
+            assert!(patch_upstream(upstream(config, false)).is_err());
+        }
+        for flags in [1, 2] {
+            let mut response = upstream(json!({}), true);
+            let mut body = response.body.to_vec();
+            body[0] = flags;
+            response.body = body.into();
+            assert!(patch_upstream(response).is_err());
+        }
+        for body in [
+            vec![0xff],
+            BootstrapStatsigResponse {
+                config: "invalid json".into(),
+                generated_at_ms: 0,
+            }
+            .encode_to_vec(),
+        ] {
+            let mut response = upstream(json!({}), false);
+            response.body = body.into();
+            assert!(patch_upstream(response).is_err());
+        }
+    }
+}
