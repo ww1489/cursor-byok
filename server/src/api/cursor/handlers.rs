@@ -390,3 +390,44 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>
         .transpose()
         .map_err(|error| crate::Error::Protocol(format!("invalid {name} header: {error}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_parent_headers_are_independent() {
+        for names in [
+            vec![],
+            vec!["x-parent-request-id"],
+            vec!["x-parent-agent-tool-call-id"],
+            vec!["x-parent-request-id", "x-parent-agent-tool-call-id"],
+        ] {
+            let mut headers = HeaderMap::new();
+            for name in &names {
+                headers.insert(*name, HeaderValue::from_static("parent-id"));
+            }
+            let parent = parent_headers(&headers).expect("independent parent headers are valid");
+            assert_eq!(parent.is_some(), !names.is_empty());
+        }
+    }
+
+    #[test]
+    fn subagent_parent_headers_reject_empty_and_invalid_values() {
+        for name in ["x-parent-request-id", "x-parent-agent-tool-call-id"] {
+            for value in [
+                HeaderValue::from_static(""),
+                HeaderValue::from_bytes(b"\xff").unwrap(),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-parent-request-id", HeaderValue::from_static("request"));
+                headers.insert(
+                    "x-parent-agent-tool-call-id",
+                    HeaderValue::from_static("tool"),
+                );
+                headers.insert(name, value);
+                assert!(parent_headers(&headers).is_err(), "accepted invalid {name}");
+            }
+        }
+    }
+}

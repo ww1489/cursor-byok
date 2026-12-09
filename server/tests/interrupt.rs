@@ -587,6 +587,15 @@ async fn runtime_user_message_action_interrupts_and_continues_with_new_message()
 
 #[tokio::test]
 async fn runtime_user_message_reports_delivered_and_appended() {
+    assert_runtime_user_message_delivery(false).await;
+}
+
+#[tokio::test]
+async fn subagent_runtime_user_message_without_id_reports_delivered_and_appended() {
+    assert_runtime_user_message_delivery(true).await;
+}
+
+async fn assert_runtime_user_message_delivery(missing_id: bool) {
     // A runtime user message is queued into `pending_injections` under a
     // `user-message:{id}` key, but the commit correlation only handled the
     // `inject-context:` prefix, so the entry was never cleared: the client
@@ -636,10 +645,12 @@ async fn runtime_user_message_reports_delivered_and_appended() {
             acknowledge_kv(&handle, &mut append_seqno, &frame).await;
         }
     }
+    let mut action = runtime_user_message();
+    let expected_id = runtime_message_identity(&mut action, missing_id);
     handle
         .command(TransportCommand::Append {
             seqno: append_seqno,
-            message: Box::new(runtime_user_message()),
+            message: Box::new(action),
         })
         .await
         .unwrap();
@@ -653,14 +664,14 @@ async fn runtime_user_message_reports_delivered_and_appended() {
             .expect("RunSSE closed before successful EndStream");
         let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
         if flags & connect::END_STREAM_FLAG != 0 {
-            assert_eq!(payload.as_ref(), b"{}");
+            assert_eq!(String::from_utf8_lossy(&payload), "{}");
             break;
         }
         let server = pb::AgentServerMessage::decode(payload).unwrap();
         if let Some(pb::agent_server_message::Message::InteractionUpdate(update)) = server.message {
             match update.message {
                 Some(pb::interaction_update::Message::ContextInjectionState(update)) => {
-                    assert_eq!(update.injection_id, "user-message:queued-user");
+                    assert_eq!(update.injection_id, format!("user-message:{expected_id}"));
                     match update.state.and_then(|state| state.state) {
                         Some(pb::context_injection_state::State::Queued(_)) => {
                             protocol_events.push("queued")
@@ -675,7 +686,7 @@ async fn runtime_user_message_reports_delivered_and_appended() {
                 }
                 Some(pb::interaction_update::Message::UserMessageAppended(update)) => {
                     let user = update.user_message.expect("appended user message");
-                    assert_eq!(user.message_id, "queued-user");
+                    assert_eq!(user.message_id, expected_id);
                     assert_eq!(user.text, "queued follow-up");
                     protocol_events.push("user_message_appended");
                 }
@@ -765,6 +776,15 @@ async fn tool_call_with_empty_arguments_does_not_fail_the_run() {
 
 #[tokio::test]
 async fn injected_user_context_restarts_only_the_active_model_cycle() {
+    assert_injected_user_context_delivery(false).await;
+}
+
+#[tokio::test]
+async fn subagent_injected_user_context_without_id_reports_delivered_and_appended() {
+    assert_injected_user_context_delivery(true).await;
+}
+
+async fn assert_injected_user_context_delivery(missing_id: bool) {
     let (_directory, store) = fixtures::temp_store().await;
     let provider = fake_provider::FakeProvider::default();
     provider.push_pending();
@@ -811,10 +831,12 @@ async fn injected_user_context_restarts_only_the_active_model_cycle() {
             acknowledge_kv(&handle, &mut append_seqno, &frame).await;
         }
     }
+    let mut action = runtime_injection();
+    let expected_id = runtime_message_identity(&mut action, missing_id);
     handle
         .command(TransportCommand::Append {
             seqno: append_seqno,
-            message: Box::new(runtime_injection()),
+            message: Box::new(action),
         })
         .await
         .unwrap();
@@ -828,7 +850,7 @@ async fn injected_user_context_restarts_only_the_active_model_cycle() {
             .expect("RunSSE closed before successful EndStream");
         let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
         if flags & connect::END_STREAM_FLAG != 0 {
-            assert_eq!(payload.as_ref(), b"{}");
+            assert_eq!(String::from_utf8_lossy(&payload), "{}");
             break;
         }
         let server = pb::AgentServerMessage::decode(payload).unwrap();
@@ -850,7 +872,7 @@ async fn injected_user_context_restarts_only_the_active_model_cycle() {
                 }
                 Some(pb::interaction_update::Message::UserMessageAppended(update)) => {
                     let user = update.user_message.expect("appended user message");
-                    assert_eq!(user.message_id, "injected-user");
+                    assert_eq!(user.message_id, expected_id);
                     assert_eq!(user.text, "injected follow-up");
                     protocol_events.push("user_message_appended");
                 }
@@ -2003,5 +2025,36 @@ fn subagent_aborted(id: u32) -> pb::AgentClientMessage {
                 ..Default::default()
             },
         )),
+    }
+}
+
+fn runtime_message_identity(message: &mut pb::AgentClientMessage, missing_id: bool) -> String {
+    let Some(pb::agent_client_message::Message::ConversationAction(action)) =
+        message.message.as_mut()
+    else {
+        unreachable!()
+    };
+    let user = match action.action.as_mut().unwrap() {
+        pb::conversation_action::Action::UserMessageAction(action) => {
+            action.user_message.as_mut().unwrap()
+        }
+        pb::conversation_action::Action::InjectContextAction(action) => {
+            let Some(pb::inject_context_action::Payload::UserContext(context)) =
+                action.payload.as_mut()
+            else {
+                unreachable!()
+            };
+            context.user_message.as_mut().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    if missing_id {
+        user.message_id.clear();
+        format!(
+            "synthetic:{}",
+            cursor_server::store::BlobId::digest(&user.encode_to_vec()).to_base64()
+        )
+    } else {
+        user.message_id.clone()
     }
 }

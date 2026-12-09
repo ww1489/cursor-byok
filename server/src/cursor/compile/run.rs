@@ -612,3 +612,110 @@ fn exec_context(
         mcp_routes: context::meta_mcp_routes(request_context),
     }
 }
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+    use prost::Message as _;
+
+    fn project(user: pb::UserMessage) -> ActionProjection {
+        action(&pb::AgentRunRequest {
+            action: Some(pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::UserMessageAction(
+                    pb::UserMessageAction {
+                        user_message: Some(user),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap_or_else(|error| panic!("subagent action rejected: {error}"))
+    }
+
+    #[test]
+    fn subagent_missing_message_id_uses_full_payload_identity() {
+        let user = pb::UserMessage {
+            text: "explore".into(),
+            mode: pb::AgentMode::Agent as i32,
+            ..Default::default()
+        };
+        let expected = format!(
+            "synthetic:{}",
+            BlobId::digest(&user.encode_to_vec()).to_base64()
+        );
+        let first = project(user.clone());
+        assert_eq!(first.turn_user.unwrap().message_id, expected);
+        assert_eq!(first.input_id, Some(format!("cursor:user:{expected}")));
+        assert_eq!(project(user.clone()).input_id, first.input_id);
+        let mut changed = user.clone();
+        changed.subagent_system_reminder = Some("different task constraints".into());
+        assert_ne!(project(changed).input_id, first.input_id);
+        let mut changed = user.clone();
+        changed.selected_context = Some(pb::SelectedContext {
+            extra_context: vec!["different context".into()],
+            ..Default::default()
+        });
+        assert_ne!(project(changed).input_id, first.input_id);
+        let mut changed = user;
+        changed.text = "different task".into();
+        assert_ne!(project(changed).input_id, first.input_id);
+    }
+
+    #[test]
+    fn subagent_identity_survives_protobuf_decode_with_folder_maps() {
+        let user = pb::UserMessage {
+            text: "inspect folder".into(),
+            selected_context: Some(pb::SelectedContext {
+                folders: vec![pb::SelectedFolder {
+                    path: "/workspace".into(),
+                    directory_tree: Some(pb::LsDirectoryTreeNode {
+                        full_subtree_extension_counts: (0..16)
+                            .map(|index| (format!("ext-{index}"), index))
+                            .collect(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = user.encode_to_vec();
+        let first = project(user).input_id;
+        for _ in 0..4 {
+            let decoded = pb::UserMessage::decode(bytes.as_slice()).unwrap();
+            assert_eq!(project(decoded).input_id, first);
+        }
+    }
+
+    #[test]
+    fn subagent_explicit_message_id_is_preserved() {
+        let projected = project(pb::UserMessage {
+            text: "explore".into(),
+            message_id: "explicit-id".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            projected.input_id.as_deref(),
+            Some("cursor:user:explicit-id")
+        );
+        assert_eq!(projected.turn_user.unwrap().message_id, "explicit-id");
+    }
+
+    #[test]
+    fn subagent_summarize_without_message_id_keeps_compaction_semantics() {
+        let projected = project(pb::UserMessage {
+            text: "/summarize".into(),
+            ..Default::default()
+        });
+        assert!(projected.compacting);
+        assert!(projected.input_id.is_none());
+        assert!(projected
+            .turn_user
+            .unwrap()
+            .message_id
+            .starts_with("synthetic:"));
+    }
+}
