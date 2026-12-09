@@ -70,3 +70,77 @@ async fn dropping_an_output_subscription_does_not_remove_the_transport() {
 
     handle.command(TransportCommand::Disconnect).await.unwrap();
 }
+
+#[tokio::test]
+async fn subagent_parent_metadata_accepts_independent_ids_and_rejects_conflicts() {
+    use cursor_server::cursor::TransportParent;
+    let (_directory, registry) = registry().await;
+    for (index, parent) in [
+        TransportParent {
+            request_id: Some("request".into()),
+            tool_call_id: None,
+        },
+        TransportParent {
+            request_id: None,
+            tool_call_id: Some("tool".into()),
+        },
+        TransportParent {
+            request_id: Some("request".into()),
+            tool_call_id: Some("tool".into()),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let handle = registry
+            .get_or_create(&format!("parent-{index}"))
+            .await
+            .unwrap();
+        handle.set_parent(parent.clone()).unwrap();
+        handle.set_parent(parent.clone()).unwrap();
+        assert_eq!(handle.parent(), Some(&parent));
+        for conflict in [
+            TransportParent {
+                request_id: Some("different-request".into()),
+                ..parent.clone()
+            },
+            TransportParent {
+                tool_call_id: Some("different-tool".into()),
+                ..parent.clone()
+            },
+        ] {
+            assert!(handle
+                .set_parent(conflict)
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting parent ids"));
+            assert_eq!(handle.parent(), Some(&parent));
+        }
+    }
+    let handle = registry.get_or_create("invalid-parent").await.unwrap();
+    for parent in [
+        TransportParent {
+            request_id: None,
+            tool_call_id: None,
+        },
+        TransportParent {
+            request_id: Some(String::new()),
+            tool_call_id: None,
+        },
+        TransportParent {
+            request_id: None,
+            tool_call_id: Some(String::new()),
+        },
+        TransportParent {
+            request_id: Some("request".into()),
+            tool_call_id: Some(String::new()),
+        },
+        TransportParent {
+            request_id: Some(String::new()),
+            tool_call_id: Some("tool".into()),
+        },
+    ] {
+        assert!(handle.set_parent(parent).is_err());
+        assert!(handle.parent().is_none());
+    }
+}

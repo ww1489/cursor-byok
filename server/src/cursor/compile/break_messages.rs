@@ -15,7 +15,7 @@ use crate::{
     Error, Result,
 };
 
-use super::{context, images};
+use super::{context, identify_user_message, images};
 
 pub(crate) enum RuntimeAction {
     Inject(pb::InjectContextAction),
@@ -32,11 +32,7 @@ pub(crate) async fn compile_user_message_action(
         .user_message
         .as_ref()
         .ok_or_else(|| Error::Protocol("Cursor user message action has no UserMessage".into()))?;
-    if user.message_id.is_empty() {
-        return Err(Error::Protocol(
-            "Cursor user message action has no message_id".into(),
-        ));
-    }
+    let user = identify_user_message(user);
     let mode = if user.mode == pb::AgentMode::Unspecified as i32 {
         current_mode
     } else {
@@ -59,7 +55,7 @@ pub(crate) async fn compile_user_message_action(
     compile(
         format!("user-message:{}", user.message_id),
         super::run::mode_from_proto(mode)?,
-        user,
+        &user,
         action.request_context.as_ref().unwrap_or(&empty_context),
         &action_context.join("\\n\\n"),
         compiler,
@@ -85,16 +81,12 @@ pub(crate) async fn compile_injection(
             let user = context.user_message.as_ref().ok_or_else(|| {
                 Error::Protocol("InjectContextAction UserContext has no UserMessage".into())
             })?;
-            if user.message_id.is_empty() {
-                return Err(Error::Protocol(
-                    "InjectContextAction UserMessage has no message_id".into(),
-                ));
-            }
+            let user = identify_user_message(user);
             let empty_context = pb::RequestContext::default();
             compile(
                 event_id,
                 super::run::mode_from_proto(mode)?,
-                user,
+                &user,
                 context.request_context.as_ref().unwrap_or(&empty_context),
                 "",
                 compiler,

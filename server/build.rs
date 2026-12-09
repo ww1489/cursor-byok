@@ -13,6 +13,8 @@ fn main() {
     );
 
     prost_build::Config::new()
+        // UserMessage identities hash protobuf bytes, including selected folder trees.
+        .btree_map([".agent.v1.LsDirectoryTreeNode.full_subtree_extension_counts"])
         .compile_protos(
             &protos,
             &[

@@ -7,7 +7,9 @@ mod images;
 mod insert_messages;
 mod model;
 mod run;
+mod user_message;
 
 pub use action::*;
 pub(crate) use break_messages::{compile_injection, compile_user_message_action, RuntimeAction};
 pub use run::*;
+pub(crate) use user_message::identify_user_message;

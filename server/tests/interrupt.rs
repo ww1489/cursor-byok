@@ -650,11 +650,21 @@ async fn assert_runtime_user_message_delivery(missing_id: bool) {
     handle
         .command(TransportCommand::Append {
             seqno: append_seqno,
-            message: Box::new(action),
+            message: Box::new(action.clone()),
         })
         .await
         .unwrap();
     append_seqno += 1;
+    if missing_id {
+        handle
+            .command(TransportCommand::Append {
+                seqno: append_seqno,
+                message: Box::new(action),
+            })
+            .await
+            .unwrap();
+        append_seqno += 1;
+    }
 
     let mut protocol_events = Vec::new();
     loop {
@@ -2057,4 +2067,173 @@ fn runtime_message_identity(message: &mut pb::AgentClientMessage, missing_id: bo
     } else {
         user.message_id.clone()
     }
+}
+
+#[tokio::test]
+async fn subagent_action_namespaces_keep_injection_then_user_distinct() {
+    assert_action_namespaces(true, false).await;
+}
+
+#[tokio::test]
+async fn subagent_action_namespaces_keep_user_then_injection_distinct() {
+    assert_action_namespaces(false, false).await;
+}
+
+#[tokio::test]
+async fn subagent_action_namespaces_keep_stale_injection_then_user_distinct() {
+    assert_action_namespaces(true, true).await;
+}
+
+async fn assert_action_namespaces(injection_first: bool, stale: bool) {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending();
+    let releases = [
+        provider.push_gated(text_response("continued after both actions")),
+        provider.push_gated(text_response("continued after both actions")),
+    ];
+    let assets =
+        PromptAssets::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompt/cursor"))
+            .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let handle = registry.get_or_create("namespace-request").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run_for(
+                "namespace-request",
+                "namespace-conversation",
+            )),
+        })
+        .await
+        .unwrap();
+    let mut seqno = 1;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while provider.requests().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial provider did not start"
+        );
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), output.recv()).await
+        {
+            acknowledge_kv(&handle, &mut seqno, &frame).await;
+        }
+    }
+    let injection = runtime_injection_for(
+        "user-message:queued-user",
+        if stale {
+            "stale-request"
+        } else {
+            "namespace-request"
+        },
+    );
+    let user = runtime_user_message();
+    let actions = if injection_first {
+        [(injection, true), (user, false)]
+    } else {
+        [(user, false), (injection, true)]
+    };
+    let mut delivered = 0;
+    for (action, is_injection) in actions {
+        handle
+            .command(TransportCommand::Append {
+                seqno,
+                message: Box::new(action),
+            })
+            .await
+            .unwrap();
+        seqno += 1;
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+                .await
+                .expect("distinct action was suppressed by an ID from another namespace")
+                .expect("stream must remain active until both actions are acknowledged");
+            let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            assert_eq!(
+                flags & connect::END_STREAM_FLAG,
+                0,
+                "{}",
+                String::from_utf8_lossy(&payload)
+            );
+            let server = pb::AgentServerMessage::decode(payload).unwrap();
+            let mut acknowledged = false;
+            if let Some(pb::agent_server_message::Message::InteractionUpdate(update)) =
+                server.message
+            {
+                match update.message {
+                    Some(pb::interaction_update::Message::ContextInjectionState(update)) => {
+                        assert_eq!(
+                            update.injection_id, "user-message:queued-user",
+                            "wire ID must be preserved"
+                        );
+                        match update.state.and_then(|state| state.state) {
+                            Some(pb::context_injection_state::State::Delivered(_)) => {
+                                delivered += 1
+                            }
+                            Some(pb::context_injection_state::State::Rejected(_)) => {
+                                assert!(stale && is_injection);
+                                acknowledged = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(pb::interaction_update::Message::UserMessageAppended(update)) => {
+                        let user = update.user_message.unwrap();
+                        assert_eq!(
+                            user.message_id,
+                            if is_injection {
+                                "injected-user"
+                            } else {
+                                "queued-user"
+                            }
+                        );
+                        acknowledged = true;
+                    }
+                    _ => {}
+                }
+            }
+            acknowledge_kv(&handle, &mut seqno, &frame).await;
+            if acknowledged {
+                break;
+            }
+        }
+    }
+    for release in releases {
+        release.notify_one();
+    }
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            assert_eq!(String::from_utf8_lossy(&payload), "{}");
+            break;
+        }
+        acknowledge_kv(&handle, &mut seqno, &frame).await;
+    }
+    assert_eq!(delivered, if stale { 1 } else { 2 });
+    let messages = store
+        .load_current_messages(&cursor_server::model::ConversationId::new(
+            "namespace-conversation",
+        ))
+        .await
+        .unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.runtime_event_id.as_deref() == Some("user-message:queued-user")));
+    assert_eq!(
+        messages
+            .iter()
+            .any(|message| message.runtime_event_id.as_deref()
+                == Some("inject-context:user-message:queued-user")),
+        !stale
+    );
 }

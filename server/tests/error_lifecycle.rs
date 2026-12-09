@@ -601,8 +601,8 @@ async fn parent_request_does_not_need_to_resolve_to_an_active_run() {
     assert_run_starts_without_parent_dependency(
         "finished-parent-request",
         Some(TransportParent {
-            request_id: "already-finished-parent".into(),
-            tool_call_id: "original-tool-call".into(),
+            request_id: Some("already-finished-parent".into()),
+            tool_call_id: Some("original-tool-call".into()),
         }),
         None,
     )
@@ -779,6 +779,22 @@ async fn subagent_run_without_message_id_starts_and_completes() {
     let provider = fake_provider::FakeProvider::default();
     provider.push(vec![
         ModelEvent::Start {
+            model_call_id: "subagent-progress".into(),
+        },
+        ModelEvent::ToolCallStart {
+            index: 0,
+            call_id: "progress".into(),
+            name: "UpdateCurrentStep".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: r#"{"final_summary":"explored repository"}"#.into(),
+        },
+        ModelEvent::ToolCallEnd { index: 0 },
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]);
+    provider.push(vec![
+        ModelEvent::Start {
             model_call_id: "subagent-model-call".into(),
         },
         ModelEvent::TextStart,
@@ -797,16 +813,28 @@ async fn subagent_run_without_message_id_starts_and_completes() {
         Arc::new(provider.clone()),
         PromptCompiler::new(assets),
     );
-    let terminal = run_to_terminal(
+    let (terminal, checkpoints) = run_to_terminal(
         &registry,
         "windows-subagent",
-        None,
+        Some(TransportParent {
+            request_id: None,
+            tool_call_id: Some("parent-task-call".into()),
+        }),
         subagent_run("explore the repository", "windows-subagent-conversation"),
     )
     .await;
 
     assert!(terminal.get("error").is_none(), "{terminal}");
-    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(provider.requests().len(), 2);
+    assert!(
+        checkpoints.iter().any(|state| {
+            state
+                .communicate_update_states_by_parent_tool_call_id
+                .get("parent-task-call")
+                .is_some_and(|state| state.final_summary.as_deref() == Some("explored repository"))
+        }),
+        "tool-only parent ID must associate subagent progress with its Task call"
+    );
     let row: (String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT run_kind, parent_run_id, parent_tool_call_id FROM runs WHERE cursor_request_id = ?",
     )
@@ -848,7 +876,7 @@ async fn subagent_retries_without_message_id_stay_idempotent() {
 
     // First attempt and a client retry with fresh request ids but the same
     // id-less message must map onto one runtime event.
-    let first = run_to_terminal(
+    let (first, _) = run_to_terminal(
         &registry,
         "synthetic-retry-a",
         None,
@@ -858,7 +886,7 @@ async fn subagent_retries_without_message_id_stay_idempotent() {
     assert!(first.get("error").is_none(), "{first}");
     wait_until_idle(store.pool(), conversation).await;
     provider.push(completed());
-    let retry = run_to_terminal(
+    let (retry, _) = run_to_terminal(
         &registry,
         "synthetic-retry-b",
         None,
@@ -871,7 +899,7 @@ async fn subagent_retries_without_message_id_stay_idempotent() {
     // A different id-less message in the same conversation keeps its own
     // identity instead of collapsing into the first event.
     provider.push(completed());
-    let other = run_to_terminal(
+    let (other, _) = run_to_terminal(
         &registry,
         "synthetic-retry-c",
         None,
@@ -896,7 +924,7 @@ async fn run_to_terminal(
     request_id: &str,
     parent: Option<TransportParent>,
     message: pb::AgentClientMessage,
-) -> serde_json::Value {
+) -> (serde_json::Value, Vec<pb::ConversationStateStructure>) {
     let handle = registry.get_or_create(request_id).await.unwrap();
     if let Some(parent) = parent {
         handle.set_parent(parent).unwrap();
@@ -911,6 +939,7 @@ async fn run_to_terminal(
         .unwrap();
 
     let mut seqno = 1;
+    let mut checkpoints = Vec::new();
     loop {
         let frame = tokio::time::timeout(std::time::Duration::from_secs(5), output.recv())
             .await
@@ -918,9 +947,17 @@ async fn run_to_terminal(
             .expect("RunSSE closed before EndStream");
         let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
         if flags & connect::END_STREAM_FLAG != 0 {
-            break serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+            break (
+                serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+                checkpoints,
+            );
         }
         let server = pb::AgentServerMessage::decode(payload).unwrap();
+        if let Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(state)) =
+            &server.message
+        {
+            checkpoints.push(state.clone());
+        }
         if let Some(pb::agent_server_message::Message::KvServerMessage(kv)) = server.message {
             handle
                 .command(TransportCommand::Append {
@@ -961,4 +998,103 @@ async fn wait_until_idle(pool: &sqlx::SqlitePool, conversation_id: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("conversation {conversation_id} never became idle");
+}
+
+#[tokio::test]
+async fn subagent_parent_request_only_starts_without_tool_association() {
+    assert_run_starts_without_parent_dependency(
+        "request-only-subagent",
+        Some(TransportParent {
+            request_id: Some("finished-parent".into()),
+            tool_call_id: None,
+        }),
+        Some("generalPurpose"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn subagent_idless_turns_preserve_provider_prefix_and_shared_context() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    for id in ["first-model-call", "second-model-call"] {
+        provider.push(vec![
+            ModelEvent::Start {
+                model_call_id: id.into(),
+            },
+            ModelEvent::TextStart,
+            ModelEvent::TextDelta("done".into()),
+            ModelEvent::TextEnd,
+            ModelEvent::Done(FinishReason::Stop),
+        ]);
+    }
+    let assets =
+        PromptAssets::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompt/cursor"))
+            .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let mut checkpoint = None;
+    for (id, text) in [
+        ("prefix-first", "first task"),
+        ("prefix-second", "second task"),
+    ] {
+        let mut message = subagent_run(text, "idless-prefix-conversation");
+        let Some(pb::agent_client_message::Message::RunRequest(request)) = message.message.as_mut()
+        else {
+            unreachable!()
+        };
+        request.conversation_state = checkpoint.take();
+        let Some(pb::conversation_action::Action::UserMessageAction(action)) = request
+            .action
+            .as_mut()
+            .and_then(|action| action.action.as_mut())
+        else {
+            unreachable!()
+        };
+        action.request_context = Some(pb::RequestContext {
+            rules: vec![pb::CursorRule {
+                content: "Use the same project rules on every turn.".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (terminal, checkpoints) = run_to_terminal(&registry, id, None, message).await;
+        assert!(terminal.get("error").is_none(), "{terminal}");
+        checkpoint = Some(
+            checkpoints
+                .last()
+                .expect("completed run publishes a checkpoint")
+                .clone(),
+        );
+        wait_until_idle(store.pool(), "idless-prefix-conversation").await;
+    }
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].prompt.instructions,
+        requests[1].prompt.instructions
+    );
+    assert!(requests[1].history.starts_with(&requests[0].history));
+    assert_eq!(
+        requests[1]
+            .history
+            .iter()
+            .filter(|message| message.message_id.starts_with("request-context:"))
+            .count(),
+        1
+    );
+    let runtime = requests[1]
+        .history
+        .iter()
+        .filter(|message| {
+            message
+                .message_id
+                .starts_with("runtime:cursor:user:synthetic:")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(runtime.len(), 2);
+    assert_ne!(runtime[0].message_id, runtime[1].message_id);
 }

@@ -14,7 +14,8 @@ use crate::{
             CheckpointBuilder,
         },
         compile::{
-            compile_injection, compile_user_message_action, CursorRunContext, RuntimeAction,
+            compile_injection, compile_user_message_action, identify_user_message,
+            CursorRunContext, RuntimeAction,
         },
         prompting::PromptCompiler,
         protocol::events,
@@ -51,14 +52,14 @@ pub struct ConversationOutput {
     runtime_actions: mpsc::UnboundedReceiver<RuntimeAction>,
     compiler: PromptCompiler,
     blob_sync: BlobSynchronizer,
-    injection_ids: HashSet<String>,
+    runtime_event_ids: HashSet<String>,
     pending_injections: HashMap<String, PendingInjection>,
     superseded: CancellationToken,
 }
 
 struct PendingInjection {
     user_message: Option<pb::UserMessage>,
-    delivery_batch_id: String,
+    injection_id: String,
 }
 
 struct InjectionState<'a> {
@@ -104,7 +105,7 @@ impl ConversationOutput {
             runtime_actions: runtime.runtime_actions,
             compiler: runtime.compiler,
             blob_sync: runtime.blob_sync,
-            injection_ids: HashSet::new(),
+            runtime_event_ids: HashSet::new(),
             pending_injections: HashMap::new(),
             superseded: runtime.superseded,
         }
@@ -494,23 +495,13 @@ impl ConversationOutput {
                             streams.clear();
                         }
                         if let CommitCause::RuntimeEvent { event_id } = &state.cause {
-                            // Injections key `pending_injections` by their raw
-                            // injection id and commit under `inject-context:{id}`,
-                            // while runtime user messages key it by (and commit
-                            // under) the full `user-message:{id}` event id. Strip
-                            // the injection prefix when present and otherwise use
-                            // the event id verbatim so both are cleared and emit
-                            // their delivered/appended events.
-                            let injection_id = event_id
-                                .strip_prefix("inject-context:")
-                                .unwrap_or(event_id.as_str());
-                            if let Some(pending) = self.pending_injections.remove(injection_id) {
+                            if let Some(pending) = self.pending_injections.remove(event_id) {
                                 let delivered_at_ms = crate::cursor::tools::runtime::now_ms()
                                     .min(i64::MAX as u64)
                                     as i64;
                                 self.handle.emit(&events::context_injection_delivered(
-                                    injection_id.to_owned(),
-                                    pending.delivery_batch_id.clone(),
+                                    pending.injection_id.clone(),
+                                    pending.injection_id,
                                     delivered_at_ms,
                                 ))?;
                                 if let Some(user_message) = pending.user_message {
@@ -839,10 +830,14 @@ impl ConversationOutput {
         interrupted_rounds: &mut HashSet<ToolRoundId>,
         interrupted_tool_calls: &mut HashSet<String>,
     ) -> Result<()> {
-        let user_message = action.user_message.clone().ok_or_else(|| {
+        let user_message = action.user_message.as_ref().ok_or_else(|| {
             Error::Protocol("Cursor user message action has no UserMessage".into())
         })?;
+        let user_message = identify_user_message(user_message);
         let injection_id = format!("user-message:{}", user_message.message_id);
+        if self.runtime_event_ids.contains(&injection_id) {
+            return Ok(());
+        }
         let message = compile_user_message_action(
             &action,
             self.context.mode,
@@ -879,7 +874,8 @@ impl ConversationOutput {
                 "InjectContextAction has no injection_id".into(),
             ));
         }
-        if self.injection_ids.contains(&action.injection_id) {
+        let event_id = format!("inject-context:{}", action.injection_id);
+        if self.runtime_event_ids.contains(&event_id) {
             return Ok(());
         }
         if action.expected_run_id != self.context.request_id {
@@ -891,12 +887,12 @@ impl ConversationOutput {
                 action.injection_id.clone(),
                 reason,
             ))?;
-            self.injection_ids.insert(action.injection_id);
+            self.runtime_event_ids.insert(event_id);
             return Ok(());
         }
         let user_message = match action.payload.as_ref() {
             Some(pb::inject_context_action::Payload::UserContext(context)) => {
-                context.user_message.clone()
+                context.user_message.as_ref().map(identify_user_message)
             }
             _ => None,
         };
@@ -924,13 +920,16 @@ impl ConversationOutput {
         message: crate::model::CanonicalMessage,
         state: InjectionState<'_>,
     ) -> Result<()> {
-        let delivery_batch_id = injection_id.clone();
-        self.injection_ids.insert(injection_id.clone());
+        let event_id = message
+            .runtime_event_id
+            .clone()
+            .ok_or_else(|| Error::Protocol("runtime message has no event identity".into()))?;
+        self.runtime_event_ids.insert(event_id.clone());
         self.pending_injections.insert(
-            injection_id.clone(),
+            event_id.clone(),
             PendingInjection {
                 user_message,
-                delivery_batch_id,
+                injection_id: injection_id.clone(),
             },
         );
         self.handle
@@ -946,10 +945,6 @@ impl ConversationOutput {
             state.interrupted_rounds.insert(round_id.clone());
         }
         self.interrupt_execs().await;
-        let event_id = message
-            .runtime_event_id
-            .clone()
-            .ok_or_else(|| Error::Protocol("runtime message has no event identity".into()))?;
         let registry = self.registry.clone();
         let conversation_id = ConversationId::new(&self.context.exec.conversation_id);
         tokio::spawn(async move {
