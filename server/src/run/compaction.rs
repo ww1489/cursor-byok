@@ -70,11 +70,15 @@ pub(super) fn compaction_history(
     history: Vec<ProjectedMessage>,
     context_window: Option<u64>,
 ) -> Vec<ProjectedMessage> {
-    super::history::user_terminated(
-        trim_to_context(history, context_window),
-        "compaction:instruction",
-        INSTRUCTIONS,
-    )
+    let mut history = trim_to_context(history, context_window);
+    history.push(ProjectedMessage {
+        message_id: "compaction:instruction".into(),
+        role: Role::User,
+        content: ProjectedContent::Parts(vec![crate::model::ContentPart::Text {
+            text: INSTRUCTIONS.into(),
+        }]),
+    });
+    history
 }
 
 fn trim_to_context(
@@ -195,16 +199,101 @@ pub(super) fn partition(
 }
 
 pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
-    let serialized = serde_json::to_string(messages).unwrap_or_default();
-    let start = serialized
-        .char_indices()
-        .rev()
-        .nth(FALLBACK_CHARS.saturating_sub(1))
-        .map_or(0, |(index, _)| index);
+    let heading = "Durable recent conversation state:\n";
+    let excerpts = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            public_excerpt(message).map(|text| (index, bounded_excerpt(&text, FALLBACK_CHARS / 4)))
+        })
+        .collect::<Vec<_>>();
+    let latest_user = excerpts.iter().rposition(|(index, _)| {
+        messages[*index].role == Role::User
+            && !messages[*index].message_id.starts_with("request-context:")
+    });
+    let mut remaining = FALLBACK_CHARS - heading.chars().count();
+    let mut kept = Vec::new();
+    // Reserve the latest public user goal before filling the budget with recent results.
+    if let Some(index) = latest_user {
+        let (message_index, text) = &excerpts[index];
+        remaining = remaining.saturating_sub(text.chars().count() + 2);
+        kept.push((*message_index, text.clone()));
+    }
+    for (index, (message_index, text)) in excerpts.iter().enumerate().rev() {
+        if Some(index) == latest_user {
+            continue;
+        }
+        if remaining <= 2 {
+            break;
+        }
+        let text = bounded_excerpt(text, remaining - 2);
+        remaining -= text.chars().count() + 2;
+        kept.push((*message_index, text));
+    }
+    kept.sort_by_key(|(index, _)| *index);
     format!(
-        "Durable recent conversation state:\n{}",
-        &serialized[start..]
+        "{heading}{}",
+        kept.into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     )
+}
+
+fn public_excerpt(message: &CanonicalMessage) -> Option<String> {
+    use crate::model::{ContentPart, MessageContent};
+    let text = match &message.content {
+        MessageContent::Parts { parts } => parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                ContentPart::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        MessageContent::Assistant {
+            text, tool_calls, ..
+        } => {
+            let mut text = text.clone();
+            for call in tool_calls {
+                text.push_str(&format!("\nTool call {}: {}", call.name, call.arguments));
+            }
+            text
+        }
+        MessageContent::ToolResult(result) => format!(
+            "Tool {}{}: {}",
+            result.name,
+            if result.is_error { " (error)" } else { "" },
+            result.content
+        ),
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let role = match message.role {
+        Role::User => "User",
+        Role::Assistant => "Assistant",
+        Role::Tool => "Tool",
+        Role::System => "System",
+    };
+    Some(format!("{role}:\n{text}"))
+}
+
+fn bounded_excerpt(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.into();
+    }
+    const OMITTED: &str = "\n[…]\n";
+    if limit <= OMITTED.chars().count() {
+        return text.chars().take(limit).collect();
+    }
+    let available = limit - OMITTED.chars().count();
+    let head = text.chars().take(available.div_ceil(2)).collect::<String>();
+    let tail_start = (available / 2)
+        .checked_sub(1)
+        .and_then(|offset| text.char_indices().rev().nth(offset))
+        .map_or(text.len(), |(index, _)| index);
+    format!("{head}{OMITTED}{}", &text[tail_start..])
 }
 
 #[cfg(test)]
@@ -347,10 +436,122 @@ mod tests {
             "compaction:instruction"
         );
 
-        // An already user-terminated history is left alone.
+        // User and tool-result tails still need an explicit summarization task.
         let history = vec![assistant("a1", "answer"), user("u2", "next")];
         let prepared = compaction_history(history.clone(), Some(200_000));
-        assert_eq!(prepared, history);
+        assert_eq!(prepared[..history.len()], history);
+        assert_eq!(
+            prepared.last().unwrap().message_id,
+            "compaction:instruction"
+        );
+    }
+
+    #[test]
+    fn compaction_instruction_follows_tool_results_without_rewriting_history() {
+        let history = vec![
+            user("u1", "Review the unfinished changes"),
+            ProjectedMessage {
+                message_id: "result".into(),
+                role: Role::Tool,
+                content: ProjectedContent::ToolResult(crate::model::ToolResultContent {
+                    call_id: "read-1".into(),
+                    name: "Read".into(),
+                    content: "The file contents".into(),
+                    is_error: false,
+                    image: None,
+                    provider_parts: Vec::new(),
+                }),
+            },
+        ];
+        let compacted = compaction_history(history.clone(), Some(200_000));
+        assert_eq!(compacted[..history.len()], history);
+        let tail = compacted.last().unwrap();
+        assert_eq!(tail.role, Role::User);
+        assert!(matches!(&tail.content, ProjectedContent::Parts(parts)
+            if matches!(parts.as_slice(), [ContentPart::Text { text }] if text == INSTRUCTIONS)));
+    }
+
+    #[test]
+    fn fallback_summary_uses_public_content_before_bounding() {
+        use crate::model::{MessageContent, ProviderReplayState, ToolResultContent};
+        let signature = (0..4_000)
+            .map(|index| format!("{:08x}", index * 7919))
+            .collect::<String>();
+        let messages = vec![
+            CanonicalMessage::text(
+                "goal",
+                Role::User,
+                Origin::User,
+                "Finish the settings review",
+            ),
+            CanonicalMessage {
+                message_id: "assistant".into(),
+                role: Role::Assistant,
+                origin: Origin::Assistant,
+                content: MessageContent::Assistant {
+                    text: "The theme update is complete; keyboard navigation remains.".into(),
+                    thinking: "private_reasoning_sentinel".into(),
+                    tool_round_id: None,
+                    replay_state: Some(ProviderReplayState {
+                        provider_kind: "anthropic".into(),
+                        value: serde_json::json!({"blocks":[{"type":"thinking", "thinking":"private_replay_sentinel", "signature":signature}]}),
+                    }),
+                    tool_calls: Vec::new(),
+                },
+                runtime_event_id: None,
+            },
+            CanonicalMessage {
+                message_id: "result".into(),
+                role: Role::Tool,
+                origin: Origin::Tool,
+                content: MessageContent::ToolResult(ToolResultContent {
+                    call_id: "read-1".into(),
+                    name: "Read".into(),
+                    content: "Keyboard navigation test failed".into(),
+                    is_error: true,
+                    image: None,
+                    provider_parts: Vec::new(),
+                }),
+                runtime_event_id: None,
+            },
+            CanonicalMessage::parts(
+                "image",
+                Role::User,
+                Origin::User,
+                vec![ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: b"binary_image_sentinel".repeat(20_000),
+                }],
+            ),
+        ];
+        let summary = fallback_summary(&messages);
+        assert!(summary.contains("Finish the settings review"));
+        assert!(summary.contains("keyboard navigation remains"));
+        assert!(summary.contains("Keyboard navigation test failed"));
+        assert!(summary.contains("Read"));
+        assert!(!summary.contains("private_reasoning_sentinel"));
+        assert!(!summary.contains("private_replay_sentinel"));
+        assert!(!summary.contains(&signature[signature.len() - 64..]));
+        assert!(!summary.contains("YmluYXJ5X2ltYWdlX3NlbnRpbmVs"));
+        assert!(summary.chars().count() <= FALLBACK_CHARS);
+        assert_eq!(summary, fallback_summary(&messages));
+    }
+
+    #[test]
+    fn fallback_summary_keeps_the_latest_goal_amid_large_unicode_results() {
+        let messages = vec![
+            CanonicalMessage::text("goal", Role::User, Origin::User, "目标：完成设置审查🙂"),
+            CanonicalMessage::text(
+                "output",
+                Role::Assistant,
+                Origin::Assistant,
+                "日志🙂".repeat(10_000),
+            ),
+        ];
+        let summary = fallback_summary(&messages);
+        assert!(summary.contains("目标：完成设置审查🙂"));
+        assert!(summary.chars().count() <= FALLBACK_CHARS);
+        assert_eq!(summary, fallback_summary(&messages));
     }
 
     #[test]
@@ -398,6 +599,14 @@ mod tests {
         let prepared = compaction_history(history.clone(), None);
         assert_eq!(prepared[..2], history[..]);
         assert_eq!(prepared.last().unwrap().role, Role::User);
+    }
+
+    #[test]
+    fn excerpts_respect_every_small_unicode_budget() {
+        let text = "目标🙂结果🧭".repeat(10);
+        for limit in 0..50 {
+            assert!(bounded_excerpt(&text, limit).chars().count() <= limit);
+        }
     }
 
     #[test]

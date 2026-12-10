@@ -502,6 +502,222 @@ fn windowed_model(model_id: &str, context_window_tokens: Option<u64>) -> ModelCo
 }
 
 #[tokio::test]
+async fn empty_compaction_summary_continues_with_public_fallback() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let model = store
+        .create_model(&windowed_model("empty-summary", Some(100_000)))
+        .await
+        .unwrap();
+    let provider = fake_provider::FakeProvider::default();
+    let mut first_response = text_response(
+        &format!(
+            "Public progress: review remains unfinished\n{}",
+            "x".repeat(400_000)
+        ),
+        150_000,
+        1_000,
+    );
+    first_response.insert(first_response.len() - 1, ModelEvent::ProviderReplayState(
+        cursor_server::model::ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: serde_json::json!({"blocks":[{"type":"thinking", "thinking":"internal_only", "signature":"OPAQUE_REPLAY_SENTINEL".repeat(2_000)}]}),
+        },
+    ));
+    provider.push(first_response);
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "empty-summary".into(),
+        },
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    provider.push(text_response("continued after empty summary", 200, 10));
+    let registry = compaction_registry(store.clone(), &provider);
+    let first = run(
+        &registry,
+        "empty-first",
+        user_request(
+            "empty-conversation",
+            "first",
+            "Review keyboard navigation",
+            &model.model_hash,
+            None,
+        ),
+    )
+    .await;
+    let output = run(
+        &registry,
+        "empty-second",
+        user_request(
+            "empty-conversation",
+            "second",
+            "Continue the review",
+            &model.model_hash,
+            first.checkpoints.last().cloned(),
+        ),
+    )
+    .await;
+    assert_eq!(output.summary_completed, 1);
+    assert_eq!(output.turn_ended, 1);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].model.reasoning.enabled, Some(false));
+    let summary = requests[2]
+        .history
+        .iter()
+        .find_map(|message| match &message.content {
+            ProjectedContent::Parts(parts) => parts.iter().find_map(|part| match part {
+                ContentPart::Text { text } if text.starts_with("<conversation_summary>") => {
+                    Some(text)
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("continued request includes fallback summary");
+    assert!(summary.contains("Review keyboard navigation"));
+    assert!(summary.contains("Public progress"));
+    assert!(!summary.contains("OPAQUE_REPLAY_SENTINEL"));
+    assert!(!summary.contains("internal_only"));
+}
+
+#[tokio::test]
+async fn compaction_refusal_preserves_history_without_retry_or_continuation() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let model = store
+        .create_model(&windowed_model("summary-refusal", Some(100_000)))
+        .await
+        .unwrap();
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(text_response(
+        &"public progress ".repeat(30_000),
+        150_000,
+        1_000,
+    ));
+    provider.push_error(cursor_server::Error::ProviderRefusal {
+        provider: "Anthropic",
+        details: serde_json::json!({"type":"refusal", "category":"reasoning_extraction", "explanation":"Synthetic upstream block"}),
+    });
+    provider.push(text_response("must not continue after refusal", 100, 10));
+    let registry = compaction_registry(store.clone(), &provider);
+    let conversation = ConversationId::new("summary-refusal-conversation");
+    let first = run(
+        &registry,
+        "summary-refusal-first",
+        user_request(
+            conversation.as_str(),
+            "first",
+            "Review the changes",
+            &model.model_hash,
+            None,
+        ),
+    )
+    .await;
+    let before_checkpoint = store
+        .conversation(&conversation)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_checkpoint_id;
+    let before = store
+        .load_checkpoint_messages(before_checkpoint)
+        .await
+        .unwrap();
+    let output = run(
+        &registry,
+        "summary-refusal-second",
+        user_request(
+            conversation.as_str(),
+            "second",
+            "Continue",
+            &model.model_hash,
+            first.checkpoints.last().cloned(),
+        ),
+    )
+    .await;
+    assert_eq!(output.summary_started, 1);
+    assert_eq!(output.summary_completed, 0);
+    assert_eq!(output.turn_ended, 0);
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "refusal must not retry or continue"
+    );
+    assert!(output.end_stream["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("reasoning_extraction"));
+    let after_checkpoint = store
+        .conversation(&conversation)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_checkpoint_id;
+    let after = store
+        .load_checkpoint_messages(after_checkpoint)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .load_checkpoint_messages(before_checkpoint)
+            .await
+            .unwrap()
+            == before,
+        "refusal must not change the original committed checkpoint"
+    );
+    // Cursor hydration assigns cursor-root identities to assistant messages.
+    // Their complete provider-visible role and content must remain unchanged.
+    let before_projection = cursor_server::model::project_messages(&before).unwrap();
+    let after_projection = cursor_server::model::project_messages(&after).unwrap();
+    assert!(
+        after_projection.len() >= before_projection.len()
+            && before_projection
+                .iter()
+                .zip(&after_projection)
+                .all(|(old, new)| old.role == new.role && old.content == new.content),
+        "refusal must preserve every provider-visible message in the history prefix"
+    );
+    assert!(!after
+        .iter()
+        .any(|message| message.message_id.starts_with("runtime:summary:")));
+}
+
+fn compaction_registry(
+    store: cursor_server::store::Store,
+    provider: &fake_provider::FakeProvider,
+) -> TransportRegistry {
+    let assets =
+        PromptAssets::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompt/cursor"))
+            .unwrap();
+    TransportRegistry::new(
+        store,
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    )
+}
+
+#[tokio::test]
+async fn compaction_reasoning_override_survives_saved_model_defaults() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let mut input = windowed_model("claude-compaction", Some(200_000));
+    input.model_type = ModelType::Anthropic;
+    input.anthropic_thinking_effort = Some("xhigh".into());
+    let configured = store.create_model(&input).await.unwrap();
+    let mut model = cursor_server::model::ModelSpec::new(configured.model_hash.clone());
+    configured.configure(&mut model);
+    assert_eq!(model.reasoning.enabled, Some(true));
+    assert_eq!(model.reasoning.effort.as_deref(), Some("xhigh"));
+
+    // Compaction overrides are applied after resolving the user's model.
+    model.max_output_tokens = Some(4_096);
+    model.reasoning.enabled = Some(false);
+    model.reasoning.effort = None;
+    configured.configure(&mut model);
+    assert_eq!(model.reasoning.enabled, Some(false));
+    assert_eq!(model.reasoning.effort, None);
+    assert_eq!(model.max_output_tokens, Some(4_096));
+}
+
+#[tokio::test]
 async fn provider_overflow_refusal_compacts_and_retries_once() {
     // The estimate cleared the compaction check, but the provider counted
     // more and refused. The refusal is the trigger the estimate missed.
@@ -670,6 +886,7 @@ struct Output {
     turn_ended: usize,
     token_delta: usize,
     interaction_events: Vec<String>,
+    end_stream: serde_json::Value,
 }
 
 async fn run(
@@ -695,6 +912,7 @@ async fn run(
             .unwrap();
         let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
         if flags & connect::END_STREAM_FLAG != 0 {
+            output.end_stream = serde_json::from_slice(&payload).unwrap();
             return output;
         }
         let server = pb::AgentServerMessage::decode(payload).unwrap();

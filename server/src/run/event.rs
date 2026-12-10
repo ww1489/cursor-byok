@@ -10,6 +10,10 @@ use crate::model::{CheckpointId, ToolCall, ToolRoundId, Usage};
 pub enum RunFailure {
     Protocol(String),
     Provider(String),
+    ProviderRefusal {
+        provider: &'static str,
+        details: serde_json::Value,
+    },
     Store(String),
     Client(String),
 }
@@ -18,7 +22,7 @@ impl RunFailure {
     pub fn category(&self) -> &'static str {
         match self {
             Self::Protocol(_) => "protocol",
-            Self::Provider(_) => "provider",
+            Self::Provider(_) | Self::ProviderRefusal { .. } => "provider",
             Self::Store(_) => "store",
             Self::Client(_) => "client",
         }
@@ -31,6 +35,9 @@ impl From<crate::Error> for RunFailure {
         match error {
             Error::Protocol(message) | Error::Config(message) => Self::Protocol(message),
             Error::Provider(message) => Self::Provider(message),
+            Error::ProviderRefusal { provider, details } => {
+                Self::ProviderRefusal { provider, details }
+            }
             Error::Store(message) => Self::Store(message),
             Error::Cancelled => Self::Client("run was cancelled".into()),
             Error::Http(error) => Self::Provider(error.to_string()),

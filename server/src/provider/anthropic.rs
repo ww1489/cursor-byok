@@ -208,10 +208,19 @@ impl Provider for AnthropicProvider {
                         if let Some(usage) = value.get("usage") {
                             merge_usage(final_usage.get_or_insert_default(), anthropic_usage(usage));
                         }
+                        if value.pointer("/delta/stop_reason").and_then(Value::as_str) == Some("refusal") {
+                            if let Some(usage) = final_usage.take() {
+                                yield ModelEvent::Usage(usage);
+                            }
+                            Err(Error::ProviderRefusal {
+                                provider: "Anthropic",
+                                details: value.pointer("/delta/stop_details").cloned().unwrap_or(Value::Null),
+                            })?;
+                        }
                         finish = match value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                             Some("tool_use") => Some(FinishReason::ToolUse),
                             Some("max_tokens" | "model_context_window_exceeded") => Some(FinishReason::Length),
-                            Some("end_turn" | "stop_sequence" | "pause_turn" | "refusal") => Some(FinishReason::Stop),
+                            Some("end_turn" | "stop_sequence" | "pause_turn") => Some(FinishReason::Stop),
                             None => finish,
                             Some(_) => Some(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop }),
                         };
@@ -304,7 +313,7 @@ fn apply_model(body: &mut Value, model: &crate::model::ModelSpec) -> Result<()> 
     let object = body
         .as_object_mut()
         .ok_or_else(|| Error::Provider("Anthropic request body is not an object".into()))?;
-    if model.reasoning.enabled {
+    if model.reasoning.enabled.unwrap_or(false) {
         object.insert(
             "thinking".into(),
             json!({"type":"adaptive", "display":"summarized"}),

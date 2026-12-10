@@ -196,13 +196,19 @@ impl ModelConfig {
         if model.context_window_tokens.is_none() {
             model.context_window_tokens = self.context_window_tokens;
         }
-        if model.reasoning.effort.is_none() {
-            model.reasoning.effort = match self.model_type {
-                ModelType::OpenAi => self.reasoning_effort.clone(),
-                ModelType::Anthropic => self.anthropic_thinking_effort.clone(),
-            };
+        if model.reasoning.enabled == Some(false) {
+            model.reasoning.effort = None;
+        } else {
+            if model.reasoning.effort.is_none() {
+                model.reasoning.effort = match self.model_type {
+                    ModelType::OpenAi => self.reasoning_effort.clone(),
+                    ModelType::Anthropic => self.anthropic_thinking_effort.clone(),
+                };
+            }
+            if model.reasoning.effort.is_some() {
+                model.reasoning.enabled = Some(true);
+            }
         }
-        model.reasoning.enabled |= model.reasoning.effort.is_some();
     }
 }
 
@@ -437,7 +443,8 @@ fn empty_object_ref() -> &'static serde_json::Value {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReasoningSpec {
-    pub enabled: bool,
+    /// None inherits the configured model default; false is an explicit override.
+    pub enabled: Option<bool>,
     pub effort: Option<String>,
 }
 

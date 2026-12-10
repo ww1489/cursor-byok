@@ -271,7 +271,7 @@ impl CallRecorder {
     pub async fn failed(&self, error: &crate::Error) -> Result<()> {
         self.finish(
             "error",
-            None,
+            matches!(error, crate::Error::ProviderRefusal { .. }).then_some("refusal"),
             Some(error_kind(error)),
             Some(&error.to_string()),
         )
@@ -365,7 +365,9 @@ fn finish_reason(reason: FinishReason) -> &'static str {
 
 fn error_kind(error: &crate::Error) -> &'static str {
     match error {
-        crate::Error::Provider(_) | crate::Error::Http(_) => "provider",
+        crate::Error::Provider(_)
+        | crate::Error::ProviderRefusal { .. }
+        | crate::Error::Http(_) => "provider",
         crate::Error::Cancelled => "cancelled",
         crate::Error::Database(_) | crate::Error::Store(_) => "store",
         _ => "internal",

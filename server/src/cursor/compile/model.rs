@@ -22,7 +22,9 @@ pub fn requested_model(request: &pb::AgentRunRequest) -> Result<ModelSpec> {
                 .map(|model| model.display_name.clone())
                 .filter(|name| !name.is_empty()),
             reasoning: ReasoningSpec {
-                enabled: details.is_some_and(|model| model.thinking_details.is_some()),
+                enabled: details
+                    .is_some_and(|model| model.thinking_details.is_some())
+                    .then_some(true),
                 effort: None,
             },
             latency: ModelLatency::Standard,
@@ -86,8 +88,9 @@ fn from_requested(
             .map(|model| model.display_name.clone())
             .filter(|name| !name.is_empty()),
         reasoning: ReasoningSpec {
-            enabled: model.max_mode
-                || details.is_some_and(|model| model.thinking_details.is_some()),
+            enabled: (model.max_mode
+                || details.is_some_and(|model| model.thinking_details.is_some()))
+            .then_some(true),
             effort: None,
         },
         latency: ModelLatency::Standard,
@@ -102,9 +105,15 @@ fn from_requested(
                 let effort = parameter.value.trim();
                 spec.reasoning.effort =
                     (effort != "none" && !effort.is_empty()).then(|| effort.to_string());
-                spec.reasoning.enabled |= spec.reasoning.effort.is_some();
+                if spec.reasoning.effort.is_some() {
+                    spec.reasoning.enabled = Some(true);
+                }
             }
-            "thinking" => spec.reasoning.enabled |= parse_bool(parameter)?,
+            "thinking" => {
+                if parse_bool(parameter)? {
+                    spec.reasoning.enabled = Some(true);
+                }
+            }
             "fast" => {
                 if parse_bool(parameter)? {
                     spec.latency = ModelLatency::Fast;
@@ -155,6 +164,6 @@ mod tests {
 
         assert_eq!(model.model_id, "test-model");
         assert_eq!(model.latency, ModelLatency::Standard);
-        assert!(!model.reasoning.enabled);
+        assert_eq!(model.reasoning.enabled, None);
     }
 }

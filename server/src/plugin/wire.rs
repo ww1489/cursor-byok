@@ -27,7 +27,7 @@ pub fn llm_request(invocation: &ModelInvocation) -> Result<serde_json::Value> {
             "parameters": tool.parameters,
         })).collect::<Vec<_>>(),
         "reasoning": {
-            "enabled": request.model.reasoning.enabled,
+            "enabled": request.model.reasoning.enabled.unwrap_or(false),
             "effort": request.model.reasoning.effort,
         },
         "latency": match request.model.latency {
@@ -256,6 +256,7 @@ mod tests {
         let request = llm_request(&invocation).unwrap();
         assert_eq!(request["instructions"], "be brief");
         assert_eq!(request["latency"], "standard");
+        assert_eq!(request["reasoning"]["enabled"], false);
         assert_eq!(request["cacheKey"], "conversation");
         let messages = request["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "user");

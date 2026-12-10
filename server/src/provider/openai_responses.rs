@@ -369,7 +369,7 @@ fn apply_model(
     if let Some(max) = model.max_output_tokens.or(route_max_output_tokens) {
         object.insert("max_output_tokens".into(), json!(max));
     }
-    if model.reasoning.enabled || model.reasoning.effort.is_some() {
+    if model.reasoning.enabled.unwrap_or(false) || model.reasoning.effort.is_some() {
         let mut reasoning = Map::new();
         reasoning.insert("summary".into(), json!("auto"));
         if let Some(effort) = &model.reasoning.effort {

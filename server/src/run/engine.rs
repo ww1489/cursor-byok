@@ -240,11 +240,7 @@ impl RunEngine {
             // tail is provider-visible but never committed.
             let anchored_messages = history.len();
             let history = if prepared.action == RunAction::Compact {
-                super::history::user_terminated(
-                    history,
-                    "compaction:instruction",
-                    super::compaction::INSTRUCTIONS,
-                )
+                super::compaction::compaction_history(history, prepared.model.context_window_tokens)
             } else {
                 super::history::user_terminated(history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
             };
@@ -801,7 +797,7 @@ impl RunEngine {
             .map_err(|error| RunOutcome::Failed(error.into()))?;
         let mut model = prepared.model.clone();
         model.max_output_tokens = Some(super::compaction::OUTPUT_TOKENS);
-        model.reasoning.enabled = false;
+        model.reasoning.enabled = Some(false);
         model.reasoning.effort = None;
         let invocation = crate::model::ModelInvocation {
             call_id: format!("{}:{provider_call_index}", prepared.run_id),
@@ -866,6 +862,9 @@ impl RunEngine {
         drop(silent_events);
         let _ = drain.await;
         let (summary, compaction_usage) = match (break_messages.is_some(), cycle) {
+            (_, Err(failure)) if matches!(&failure.failure, RunFailure::ProviderRefusal { .. }) => {
+                return Err(RunOutcome::Failed(failure.failure));
+            }
             (true, Ok(cycle)) => (
                 super::compaction::fallback_summary(&compactable),
                 cycle.usage,
@@ -1062,5 +1061,10 @@ fn failure_message(failure: &RunFailure) -> String {
         | RunFailure::Provider(message)
         | RunFailure::Store(message)
         | RunFailure::Client(message) => message.clone(),
+        RunFailure::ProviderRefusal { provider, details } => crate::Error::ProviderRefusal {
+            provider,
+            details: details.clone(),
+        }
+        .to_string(),
     }
 }

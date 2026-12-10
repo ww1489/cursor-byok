@@ -85,6 +85,9 @@ pub async fn consume_model_cycle(
         let event = match next {
             Ok(event) => event,
             Err(error) => {
+                if matches!(&error, crate::Error::ProviderRefusal { .. }) {
+                    interrupt_cycle(client, text_open, thinking_started.take()).await;
+                }
                 return Err(failure(error.into(), text, reasoning, usage));
             }
         };
@@ -377,7 +380,7 @@ fn failure(
         RunFailure::Protocol(_) => true,
         RunFailure::Provider(message) if is_rejected_request(message) => false,
         RunFailure::Provider(_) => true,
-        RunFailure::Store(_) | RunFailure::Client(_) => false,
+        RunFailure::ProviderRefusal { .. } | RunFailure::Store(_) | RunFailure::Client(_) => false,
     };
     Box::new(ModelCycleFailure {
         failure,
