@@ -167,23 +167,38 @@ pub(crate) async fn prepare(
     } else {
         checkpoint_prompt.clone()
     };
+    let mut replayed_input = None;
+    let input_prefix = input_id.as_ref().map(|id| format!("{id}:"));
     let proposed_base_checkpoint_id = match base_messages.as_mut() {
         Some(messages) if !messages.is_empty() => {
             validate_prompt_root(messages)?;
+            let mut retained = 0;
             messages.retain(|message| {
-                !(message.role == Role::System && message.origin == Origin::Prompt)
+                if message.role == Role::System && message.origin == Origin::Prompt {
+                    return false;
+                }
+                if let Some(event) = message.runtime_event_id.as_deref() {
+                    if input_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| event.starts_with(prefix))
+                    {
+                        replayed_input = Some((retained, event.to_string()));
+                    }
+                }
+                retained += 1;
+                true
             });
             store.import_checkpoint(&conversation_id, messages).await?
         }
         Some(_) | None => store.ensure_conversation(&conversation_id).await?,
     };
     let base_checkpoint_id = match input_id.as_deref() {
-        Some(input_id) => {
+        Some(input_id) if request.conversation_state.is_none() => {
             store
                 .anchor_input(&conversation_id, input_id, proposed_base_checkpoint_id)
                 .await?
         }
-        None => proposed_base_checkpoint_id,
+        _ => proposed_base_checkpoint_id,
     };
     let mut projected_user_context = if input_id.is_some() && !compacting && !background_completion
     {
@@ -197,21 +212,76 @@ pub(crate) async fn prepare(
     };
     if event_id.is_none() {
         if let (Some(input_id), Some(user)) = (input_id.as_deref(), turn_user.as_ref()) {
-            event_id = Some(
-                break_messages::user_event_id(
-                    input_id,
-                    checkpoint_mode,
-                    user,
-                    &request_context,
-                    &action_context,
-                    projected_user_context
-                        .as_ref()
-                        .map(|message| &message.content),
-                    compiler,
-                    blob_sync,
-                )
-                .await?,
-            );
+            let replay_context = if projected_user_context.is_none() {
+                replayed_input
+                    .as_ref()
+                    .map(|(index, previous)| {
+                        let history = base_messages.as_deref().unwrap_or_default();
+                        let context_id = format!("request-context:{previous}");
+                        let boundary = if *index > 0 && history[index - 1].message_id == context_id
+                        {
+                            index - 1
+                        } else {
+                            *index
+                        };
+                        break_messages::compile_request_context(
+                            "identity",
+                            &request_context,
+                            &history[..boundary],
+                        )
+                    })
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
+            let semantic_event = break_messages::user_event_id(
+                input_id,
+                checkpoint_mode,
+                user,
+                &request_context,
+                &action_context,
+                projected_user_context
+                    .as_ref()
+                    .or(replay_context.as_ref())
+                    .map(|message| &message.content),
+                compiler,
+                blob_sync,
+            )
+            .await?;
+            event_id = Some(match replayed_input.as_ref() {
+                Some((_, previous))
+                    if projected_user_context.is_none()
+                        && (previous == &semantic_event
+                            || previous.starts_with(&format!("{semantic_event}:"))) =>
+                {
+                    previous.clone()
+                }
+                Some((_, previous)) => {
+                    let semantic_event = if replay_context.is_some() {
+                        break_messages::user_event_id(
+                            input_id,
+                            checkpoint_mode,
+                            user,
+                            &request_context,
+                            &action_context,
+                            projected_user_context
+                                .as_ref()
+                                .map(|message| &message.content),
+                            compiler,
+                            blob_sync,
+                        )
+                        .await?
+                    } else {
+                        semantic_event
+                    };
+                    format!(
+                        "{semantic_event}:{}",
+                        BlobId::digest(previous.as_bytes()).to_base64(),
+                    )
+                }
+                None => semantic_event,
+            });
         }
     }
     let existing_runtime = match event_id.as_deref() {
