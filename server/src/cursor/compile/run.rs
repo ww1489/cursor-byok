@@ -356,6 +356,38 @@ pub(crate) async fn prepare(
                     .chain(std::iter::once(runtime))
                     .collect()
             }
+            (None, None)
+                if matches!(
+                    request
+                        .action
+                        .as_ref()
+                        .and_then(|action| action.action.as_ref()),
+                    Some(pb::conversation_action::Action::ResumeAction(_))
+                ) =>
+            {
+                let stored_history;
+                let history = match base_messages.as_deref() {
+                    Some(history) => history,
+                    None => {
+                        stored_history = store.load_checkpoint_messages(base_checkpoint_id).await?;
+                        &stored_history
+                    }
+                };
+                let context =
+                    break_messages::compile_request_context("identity", &request_context, history)?;
+                match context {
+                    Some(mut message) => {
+                        let content = serde_json::to_vec(&message.content)?;
+                        message.message_id = format!(
+                            "request-context:resume:{}:{}",
+                            base_checkpoint_id.0,
+                            BlobId::digest(&content).to_base64(),
+                        );
+                        vec![message]
+                    }
+                    None => Vec::new(),
+                }
+            }
             (None, None) => Vec::new(),
             _ => {
                 return Err(Error::Protocol(

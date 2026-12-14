@@ -413,6 +413,7 @@ async fn routed_summary_request_disables_saved_thinking_without_changing_history
                     call_id: format!("thinking-override:{index}"),
                     run_id: "thinking-override".into(),
                     conversation_id: "thinking-override".into(),
+                    prompt_cache_enabled: true,
                     provider_call_index: index as u64,
                     request: ModelRequest {
                         prompt: PromptSpec {

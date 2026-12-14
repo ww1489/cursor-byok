@@ -68,6 +68,7 @@ impl Provider for OpenAiResponsesProvider {
         let config = self.config.clone();
         let recorder = self.recorder.clone();
         Box::pin(try_stream! {
+            let cache_key = invocation.cache_key();
             let ModelInvocation { call_id, request, .. } = invocation;
             let input = responses_input(&request.history)?;
             let mut body = json!({
@@ -83,7 +84,7 @@ impl Provider for OpenAiResponsesProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
-            apply_openai_prompt_cache_key(&mut body, &request.model.model_id)?;
+            apply_openai_prompt_cache_key(&mut body, &request.model.model_id, cache_key.as_deref())?;
             apply_body_allowlist(&mut body, config.allowed_body_fields.as_ref())?;
             let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
             if let Some(recorder) = &recorder {
@@ -113,6 +114,7 @@ impl Provider for OpenAiResponsesProvider {
             futures_util::pin_mut!(source);
             let mut text_open = false;
             let mut text = String::new();
+            let mut text_index = None;
             let mut thinking_open = false;
             let mut tools = std::collections::BTreeMap::<usize, ResponseToolState>::new();
             let mut reasoning_items = Vec::new();
@@ -134,6 +136,7 @@ impl Provider for OpenAiResponsesProvider {
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or(&event.event);
                 match kind {
                     "response.output_text.delta" => {
+                        enter_response_text_item(&value, &mut text_index, &mut text);
                         if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
                         if !text_open { text_open = true; yield ModelEvent::TextStart; }
                         if let Some(delta) = value.get("delta").and_then(Value::as_str) {
@@ -142,6 +145,7 @@ impl Provider for OpenAiResponsesProvider {
                         }
                     }
                     "response.output_text.done" => {
+                        enter_response_text_item(&value, &mut text_index, &mut text);
                         if let Some(final_text) = value.get("text").and_then(Value::as_str) {
                             for event in reconcile_response_text(&mut text_open, &mut text, final_text) { yield event; }
                         }
@@ -170,6 +174,7 @@ impl Provider for OpenAiResponsesProvider {
                             }
                             Some("message") => {
                                 saw_completed_item = true;
+                                enter_response_text_item(&value, &mut text_index, &mut text);
                                 if let Some(final_text) = response_item_text(item) {
                                     for event in reconcile_response_text(&mut text_open, &mut text, &final_text) { yield event; }
                                 }
@@ -282,6 +287,15 @@ fn response_item_text(item: &Value) -> Option<String> {
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect::<String>();
     Some(text)
+}
+
+fn enter_response_text_item(value: &Value, current: &mut Option<u64>, streamed: &mut String) {
+    let Some(index) = value.get("output_index").and_then(Value::as_u64) else {
+        return;
+    };
+    if current.replace(index) != Some(index) {
+        streamed.clear();
+    }
 }
 
 fn reconcile_response_text(

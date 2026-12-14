@@ -35,16 +35,17 @@ impl Store {
     }
 
     pub async fn clear_statistics_storage(&self) -> Result<StatisticsStorage> {
-        let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut session = self.write_session().await?;
+        let mut transaction = session.begin().await?;
         Self::clear_detail_storage_tx(&mut transaction).await?;
         transaction.commit().await?;
+        session.committed();
         self.statistics_storage().await
     }
 
     pub async fn clear_all_statistics_storage(&self) -> Result<StatisticsStorage> {
-        let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut session = self.write_session().await?;
+        let mut transaction = session.begin().await?;
         Self::clear_trace_artifacts_tx(&mut transaction).await?;
         sqlx::query("DELETE FROM llm_calls")
             .execute(&mut *transaction)
@@ -53,6 +54,7 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
+        session.committed();
         self.statistics_storage().await
     }
 

@@ -310,9 +310,9 @@ impl CursorToolRuntime {
             let mut abort_ids = Vec::new();
             let mut interrupted_ids = Vec::new();
             entries.retain(|id, entry| {
-                interrupted_ids.push(*id);
                 let keep_running = entry.call.name.eq_ignore_ascii_case("Task");
                 if !keep_running {
+                    interrupted_ids.push(*id);
                     abort_ids.push(*id);
                 }
                 keep_running
@@ -364,4 +364,93 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+    use crate::cursor::tools::codec::{client_event, ClientExecEvent};
+
+    fn call(name: &str) -> ToolCall {
+        ToolCall {
+            call_id: format!("call-{name}"),
+            model_call_id: "model-call".into(),
+            index: 0,
+            name: name.into(),
+            arguments_text: String::new(),
+            argument_error: None,
+            arguments: serde_json::json!({"description": "Inspect workspace", "prompt": "inspect", "subagent_type": "generalPurpose", "model": "test-model"}),
+        }
+    }
+
+    fn task_result(id: u32) -> pb::ExecClientMessage {
+        pb::ExecClientMessage {
+            id,
+            message: Some(pb::exec_client_message::Message::SubagentResult(
+                pb::SubagentResult {
+                    result: Some(pb::subagent_result::Result::Success(pb::SubagentSuccess {
+                        agent_id: "agent-1".into(),
+                        final_message: Some("completed inspection".into()),
+                        ..Default::default()
+                    })),
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn message_interruption_keeps_task_completion_deliverable() {
+        let runtime = CursorToolRuntime::default();
+        let task = runtime
+            .reserve_exec(&call("Task"), &ExecContext::default())
+            .await
+            .unwrap();
+        let shell = runtime
+            .reserve_exec(&call("Shell"), &ExecContext::default())
+            .await
+            .unwrap();
+        let interaction = runtime
+            .reserve_interaction(&call("AskQuestion"))
+            .await
+            .unwrap();
+
+        assert_eq!(runtime.interrupt_for_message().await, vec![shell]);
+        assert_eq!(runtime.running_exec_ids().await, vec![task]);
+        assert!(runtime.is_interrupted(shell).await);
+        assert!(runtime.is_interrupted(interaction).await);
+        assert!(runtime.interrupt_for_message().await.is_empty());
+
+        let event = client_event(&task_result(task), &runtime).await.unwrap();
+        let ClientExecEvent::Completed(completion) = event else {
+            panic!("retained Task completion was suppressed after a user message");
+        };
+        assert_eq!(completion.result().call_id, "call-Task");
+        assert!(
+            !completion.result().is_error,
+            "{}",
+            completion.result().content
+        );
+        assert!(completion.result().content.contains("completed inspection"));
+        assert!(!runtime.is_interrupted(task).await);
+        assert!(matches!(
+            client_event(&task_result(task), &runtime).await.unwrap(),
+            ClientExecEvent::Pending
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_replacement_still_suppresses_task_completion() {
+        let runtime = CursorToolRuntime::default();
+        let task = runtime
+            .reserve_exec(&call("Task"), &ExecContext::default())
+            .await
+            .unwrap();
+        assert_eq!(runtime.interrupt_for_run_replacement().await, vec![task]);
+        assert!(runtime.is_interrupted(task).await);
+        assert!(matches!(
+            client_event(&task_result(task), &runtime).await.unwrap(),
+            ClientExecEvent::Pending
+        ));
+    }
 }
